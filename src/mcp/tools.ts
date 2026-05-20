@@ -8,7 +8,7 @@ import CodeGraph, { findNearestCodeGraphRoot } from '../index';
 import type { Node, Edge, SearchResult, Subgraph, TaskContext, NodeKind } from '../types';
 import { createHash } from 'crypto';
 import { writeFileSync, readFileSync, existsSync } from 'fs';
-import { clamp, validatePathWithinRoot } from '../utils';
+import { clamp, validatePathWithinRootReal } from '../utils';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { WASM_FALLBACK_FIX_RECIPE } from '../db';
@@ -177,12 +177,24 @@ function numberSourceLines(slice: string, firstLineNumber: number): string {
 /**
  * Mark a Claude session as having consulted MCP tools.
  * This enables Grep/Glob/Bash commands that would otherwise be blocked.
+ *
+ * The marker path is deterministic from the session id, so on a shared
+ * /tmp (multi-user dev boxes, shared CI runners) an attacker who can
+ * guess or observe the session id could pre-create the marker path as
+ * a symlink pointing at a victim file — and the default `writeFileSync`
+ * would follow that symlink and clobber the victim. We open with the
+ * exclusive-create flag (`wx`) instead: if anything is already at the
+ * path — a real file from a previous call OR a hostile symlink — the
+ * write is rejected with EEXIST and the function falls through to the
+ * silent-fail branch. A pre-existing marker means the session was
+ * already consulted, so the no-op is semantically correct too.
+ * See SEC-002 in SECURITY-PATCHES.md.
  */
 function markSessionConsulted(sessionId: string): void {
   try {
     const hash = createHash('md5').update(sessionId).digest('hex').slice(0, 16);
     const markerPath = join(tmpdir(), `codegraph-consulted-${hash}`);
-    writeFileSync(markerPath, new Date().toISOString(), 'utf8');
+    writeFileSync(markerPath, new Date().toISOString(), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
   } catch {
     // Silently fail - don't break MCP on marker write failure
   }
@@ -948,7 +960,9 @@ export class ToolHandler {
       if (filesIncluded >= maxFiles) break;
       if (totalChars > budget.maxOutputChars * 0.9) break;
 
-      const absPath = validatePathWithinRoot(projectRoot, filePath);
+      // Realpath check guards against symlink escapes from a malicious
+      // (or accidental) `src/foo.ts -> /outside` — see SEC-001.
+      const absPath = validatePathWithinRootReal(projectRoot, filePath);
       if (!absPath || !existsSync(absPath)) continue;
 
       let fileContent: string;

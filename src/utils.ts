@@ -147,6 +147,49 @@ export function isPathWithinRootReal(filePath: string, rootDir: string): boolean
 }
 
 /**
+ * Like {@link validatePathWithinRoot} but also resolves symlinks before
+ * deciding. Returns the resolved path (the realpath when it exists,
+ * otherwise the logical path) when the read is safe, or `null` when the
+ * file escapes the project root either logically OR via a symlink.
+ *
+ * Why this exists separately from `validatePathWithinRoot`: the logical
+ * check is cheap and right for *write* paths the caller controls. For
+ * paths we're going to READ that originate from indexed data (which a
+ * malicious repo's `.codegraph/` can shape arbitrarily), the cheap check
+ * misses the case where `src/leak.ts -> /etc/passwd`: the logical resolve
+ * stays inside the root, but the read follows the link out. See SEC-001
+ * in SECURITY-PATCHES.md.
+ */
+export function validatePathWithinRootReal(projectRoot: string, filePath: string): string | null {
+  const resolved = validatePathWithinRoot(projectRoot, filePath);
+  if (resolved === null) return null;
+
+  // realpath may fail if the file doesn't exist yet (e.g. about-to-be-
+  // written paths) or on a broken symlink. In that case the logical
+  // check above already proved the *intended* path stays in-root, and
+  // a missing file is safe to surface to the caller — they'll get an
+  // ENOENT on the actual read.
+  let realPath: string;
+  let realRoot: string;
+  try {
+    realPath = fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+  try {
+    realRoot = fs.realpathSync(projectRoot);
+  } catch {
+    // If the project root itself can't be resolved we can't reason about
+    // containment safely. Refuse rather than guess.
+    return null;
+  }
+
+  if (realPath === realRoot) return realPath;
+  if (realPath.startsWith(realRoot + path.sep)) return realPath;
+  return null;
+}
+
+/**
  * Safely parse JSON with a fallback value.
  * Prevents crashes from corrupted database metadata.
  */
